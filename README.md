@@ -40,6 +40,7 @@ app/
   prompts.py       planner, selector and comparison prompts
   llm.py           OpenAI-compatible client with deadlines, retry, JSON parsing
 eval/run_eval.py   trace replay + simulated user (Recall@5) and behaviour probes
+eval/retrieval_experiment.py  retrieval-only comparison (BM25 / embeddings / RRF hybrid)
 tests/             offline unit/API tests with a mocked LLM
 data/              SHL catalogue (unmodified)
 sample_cases/      public conversation traces
@@ -49,10 +50,11 @@ sample_cases/      public conversation traces
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -q                                  # 28 offline tests, mocked LLM
-python -m eval.run_eval --mode replay      # replays sample_cases, prints Recall@5 (needs .env with key)
+pytest -q                                  # 62 offline tests, mocked LLM
+python -m eval.run_eval --mode replay      # replays sample_cases: Recall@5, pool recall, latency, tokens (needs .env)
 python -m eval.run_eval --mode simulate    # LLM-simulated user, stops at first shortlist
-python -m eval.run_eval --probes           # behaviour probes
+python -m eval.run_eval --probes           # 23 behaviour probes
+python -m eval.retrieval_experiment        # BM25 vs embeddings vs hybrid on identical queries
 ./scripts/validate_submission.sh           # official contract checker
 ```
 

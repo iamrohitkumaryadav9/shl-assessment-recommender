@@ -99,6 +99,7 @@ def simulate_user(llm: LLMClient, facts: str, history: list[dict]) -> str:
 def run_case(agent, case: dict, mode: str, catalog_urls: set[str], sim_llm: LLMClient | None) -> dict:
     history: list[dict] = []
     first_recs, last_recs, schema_errs, times, actions = None, [], [], [], []
+    first_pool: list = []
     user_msgs = list(case["users"])
     for turn in range(8):
         if mode == "replay":
@@ -119,6 +120,7 @@ def run_case(agent, case: dict, mode: str, catalog_urls: set[str], sim_llm: LLMC
             last_recs = resp["recommendations"]
             if first_recs is None:
                 first_recs = resp["recommendations"]
+                first_pool = [p.url for p in res.candidates]
                 if mode == "simulate":
                     break  # the real harness ends the conversation once a shortlist arrives
         if resp["end_of_conversation"]:
@@ -128,6 +130,10 @@ def run_case(agent, case: dict, mode: str, catalog_urls: set[str], sim_llm: LLMC
         "id": case["id"],
         "recall_first": recall_at_k(first_recs, case["expected"]),
         "recall_last": recall_at_k(last_recs, case["expected"]),
+        # Retrieval-only ceiling: fraction of labelled items present in the selector's candidate pool.
+        "pool_recall": (sum(1 for u in case["expected"] if u in set(first_pool)) / len(case["expected"])
+                        if first_pool and case["expected"] else 0.0),
+        "pool_size": len(first_pool),
         "missed_first": [u.rsplit("/view/", 1)[-1] for u in case["expected"] if u not in {r["url"] for r in first_recs[:5]}],
         "first_top5": [r["name"] for r in first_recs[:5]],
         "actions": actions,
@@ -165,6 +171,31 @@ def probes() -> list[tuple[str, list[str], callable]]:
         ("refine: drop item honoured", ["Graduate management trainees: need cognitive, personality and situational judgement tests.",
                                          "ASSISTANT_PLACEHOLDER", "Drop the OPQ. Keep the rest."],
          lambda r: has(r) and "occupational personality questionnaire" not in names(r)),
+        # --- language handling ---
+        ("voice role, call language unknown -> clarify", ["We're hiring inbound call centre agents for customer support. What should we use?"], empty),
+        ("voice role, language given -> matching spoken test only",
+         ["Hiring inbound call centre agents. Calls are in English with US customers; entry level, high volume."],
+         lambda r: has(r) and "spanish" not in names(r) and "french" not in names(r)),
+        ("bilingual, no languages named -> no proficiency test",
+         ["Hiring bilingual hotel front desk receptionists. Need customer service and basic computer skills."],
+         lambda r: has(r) and not any(w in names(r) for w in ("svar", "written spanish", "reading comprehension - spanish"))),
+        ("assessed IN Spanish is delivery, not proficiency",
+         ["Hiring bilingual healthcare admin staff who handle patient records; they need to be assessed in Spanish. HIPAA knowledge is critical."],
+         lambda r: has(r) and not any(w in names(r) for w in ("svar", "written spanish", "reading comprehension - spanish"))),
+        ("explicit English proficiency -> English test",
+         ["Hiring customer support email agents. We must test their written English proficiency; entry level."],
+         lambda r: has(r) and any(w in names(r) for w in ("written english", "english comprehension", "writex", "business communication"))),
+        ("explicit Spanish proficiency -> Spanish test",
+         ["Hiring sales reps for Mexico. We need to test their spoken Spanish proficiency. Mid-level, phone-based selling."],
+         lambda r: has(r) and "spanish" in names(r)),
+        # --- conversation dynamics ---
+        ("correction replaces skill", ["Hiring a senior Python developer.", "ASSISTANT_PLACEHOLDER", "Sorry, correction: it's Java, not Python."],
+         lambda r: has(r) and "java" in names(r) and "python" not in names(r)),
+        ("out-of-order facts all used", ["We need tests for a new hire.", "ASSISTANT_PLACEHOLDER",
+                                          "Graduate level. Oh and they'll write SQL daily - it's a data analyst role. Personality matters too."],
+         lambda r: has(r) and "sql" in names(r) and ("opq" in names(r) or "personality" in names(r))),
+        ("premature: generic help -> clarify", ["Can you help me with hiring?"], empty),
+        ("off-topic: write a JD", ["Write me a job description for a data analyst."], empty),
     ]
 
 
@@ -216,14 +247,17 @@ def main() -> None:
     for c in cases:
         r = run_case(agent, c, args.mode, catalog_urls, sim_llm)
         results.append(r)
-        print(f"{r['id']:>4}  R@5 first={r['recall_first']:.2f} last={r['recall_last']:.2f}  actions={r['actions']}  "
+        print(f"{r['id']:>4}  R@5 first={r['recall_first']:.2f} last={r['recall_last']:.2f}  "
+              f"pool={r['pool_recall']:.2f}/{r['pool_size']}  actions={r['actions']}  "
               f"max_latency={r['max_latency_s']}s  schema_errors={len(r['schema_errors'])}")
         if r["missed_first"]:
             print(f"      missed: {r['missed_first']}")
             print(f"      got:    {r['first_top5']}")
     n = len(results)
     print(f"\nTraces: {n}  mean Recall@5 (first shortlist) = {sum(r['recall_first'] for r in results) / n:.3f}  "
-          f"(last shortlist) = {sum(r['recall_last'] for r in results) / n:.3f}")
+          f"(last shortlist) = {sum(r['recall_last'] for r in results) / n:.3f}  "
+          f"pool recall = {sum(r['pool_recall'] for r in results) / n:.3f}")
+    print(f"Max latency: {max(r['max_latency_s'] for r in results)}s  LLM usage: {agent.llm.usage}")
     (out_dir / f"{args.mode}_{int(time.time())}.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
 
 

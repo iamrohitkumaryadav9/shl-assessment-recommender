@@ -27,6 +27,8 @@ class LLMClient:
         self.base_url = base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "")
         self.model = model
         self._client = None
+        # Cumulative usage, for evaluation/cost reporting only (not per-conversation state).
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
     @property
     def available(self) -> bool:
@@ -67,6 +69,10 @@ class LLMClient:
                     timeout=min(remaining - 1, 14),
                     **extra,
                 )
+                self.usage["calls"] += 1
+                if getattr(resp, "usage", None):
+                    self.usage["prompt_tokens"] += resp.usage.prompt_tokens or 0
+                    self.usage["completion_tokens"] += resp.usage.completion_tokens or 0
                 text = resp.choices[0].message.content or ""
                 return parse_json_object(text)
             except Exception as e:  # network, timeout, HTTP or parse errors

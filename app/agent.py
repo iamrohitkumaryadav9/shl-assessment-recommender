@@ -43,6 +43,7 @@ class AgentReply:
     recommendations: list[Product] = field(default_factory=list)
     end_of_conversation: bool = False
     action: str = ""  # for logging/evaluation only; not part of the API response
+    candidates: list[Product] = field(default_factory=list)  # retrieval pool, evaluation only
 
     def to_response(self) -> dict:
         return {
@@ -71,6 +72,12 @@ def _as_str(v) -> str:
 class Agent:
     def __init__(self, catalog: Catalog, index: BM25Index, llm: LLMClient):
         self.catalog, self.index, self.llm = catalog, index, llm
+        # Number of spoken-language screens per language, derived from catalogue names.
+        self.spoken_variants: dict[str, int] = {}
+        for p in catalog.products:
+            lang = conv.product_test_language(p.name)
+            if lang and "spoken" in p.name.lower():
+                self.spoken_variants[lang] = self.spoken_variants.get(lang, 0) + 1
 
     # ------------------------------------------------------------ entry point
     def respond(self, messages: list[dict]) -> AgentReply:
@@ -172,7 +179,51 @@ class Agent:
         if (action == "recommend" and st.user_turns == 1 and not st.previous_shortlist and vague
                 and len(st.all_user_text.split()) <= 8):
             action = "clarify"
+        # Voice roles: the spoken-language screen depends on call language/accent. Ask once, if budget allows.
+        already_asked = any(m["role"] == "assistant" and m["content"] == conv.CALL_LANGUAGE_QUESTION for m in st.messages)
+        if (action == "recommend" and not st.previous_shortlist and not already_asked
+                and conv.is_voice_role(st.all_user_text) and not conv.call_language_known(st.all_user_text)
+                and st.clarifications_asked < conv.MAX_CLARIFICATIONS and st.user_turns < conv.MAX_USER_TURNS - 1
+                and not conv.is_no_preference(st.last_user)):
+            plan["clarifying_question"] = conv.CALL_LANGUAGE_QUESTION
+            action = "clarify"
+        # Voice role, language known but several accent variants exist for it in the catalogue: one follow-up,
+        # only once a question has already been asked (it completes the language answer, never opens with it).
+        langs = conv.languages_mentioned(st.all_user_text)
+        multi = [l for l in langs if self.spoken_variants.get(l, 0) > 1]
+        accent_asked = any(m["role"] == "assistant" and m["content"].startswith(conv.ACCENT_QUESTION[:40])
+                           for m in st.messages)
+        if (action == "recommend" and st.clarifications_asked >= 1 and not accent_asked and len(multi) == 1
+                and conv.is_voice_role(st.all_user_text)
+                and not st.previous_shortlist and not conv.accent_known(st.all_user_text)
+                and st.clarifications_asked < conv.MAX_CLARIFICATIONS and st.user_turns < conv.MAX_USER_TURNS - 1
+                and not conv.is_no_preference(st.last_user)):
+            plan["clarifying_question"] = conv.ACCENT_QUESTION.format(lang=multi[0].capitalize())
+            action = "clarify"
+        # Questions or pushback about shortlisted items are in scope, even if the planner called them off-topic.
+        if (action == "refuse" and plan["refusal_type"] not in ("legal", "injection") and st.previous_shortlist
+                and not conv.has_off_topic_signal(st.last_user) and not conv.is_legal(st.last_user)
+                and self._mentions_any(st.last_user, st.previous_shortlist, prefix=False)):
+            action = "compare"
         return action
+
+    def _mentions_any(self, text: str, products: list[Product], prefix: bool = True) -> list[Product]:
+        """Products referred to in `text` by a distinctive name word or alias.
+
+        prefix=True also matches word prefixes ('REST' -> 'RESTful'), used for short "drop X" objects.
+        """
+        generic = {"new", "shl", "level", "test", "tests", "the", "and", "report", "interactive", "verify", "for",
+                   "with", "skills", "development", "assessment", "questionnaire", "general"}
+        twords = [w for w in re.findall(r"[a-z0-9+]+", text.lower()) if len(w) > 2 and w not in generic]
+        hits = []
+        for p in products:
+            aliases = {a for a, ap in self.catalog.aliases.items() if ap == p}
+            pwords = [w for w in re.findall(r"[a-z0-9+]+", p.name.lower()) if len(w) > 2 and w not in generic]
+            word_hit = any(tw in pwords or (prefix and any(pw.startswith(tw) for pw in pwords)) for tw in twords)
+            alias_hit = any(re.search(rf"(?<![\w+]){re.escape(a)}(?![\w+])", text.lower()) for a in aliases)
+            if word_hit or alias_hit:
+                hits.append(p)
+        return hits
 
     # --------------------------------------------------------- recommendation
     def _resolve(self, names: list[str]) -> list[Product]:
@@ -191,14 +242,10 @@ class Agent:
         # Explicit "drop/remove X" in the latest message, resolved against the current shortlist.
         # Only the object right after the verb counts ("Drop REST - ... Spring ..." must not drop Spring).
         frags = re.findall(r"\b(?:drop|remove|exclude|skip|without)\s+(?:the\s+)?([^.,;:!?—–-]+)", st.last_user, re.I)
-        generic = {"new", "shl", "level", "test", "tests", "the", "and", "report", "interactive", "verify"}
         for frag in frags:
-            fwords = [w for w in re.findall(r"[a-z0-9+]+", frag.lower())[:3] if len(w) > 2 and w not in generic]
-            for p in st.previous_shortlist:
-                aliases = {a for a, ap in self.catalog.aliases.items() if ap == p}
-                pwords = [w for w in re.findall(r"[a-z0-9+]+", p.name.lower()) if len(w) > 2 and w not in generic]
-                if any(fw in aliases or any(pw.startswith(fw) for pw in pwords) for fw in fwords):
-                    excluded.add(p.url)
+            head = " ".join(frag.split()[:3])
+            for p in self._mentions_any(head, st.previous_shortlist):
+                excluded.add(p.url)
         return excluded
 
     def _recommend(self, plan: dict, st: conv.ConversationState, deadline: float, use_llm: bool) -> AgentReply:
@@ -207,8 +254,10 @@ class Agent:
         excluded = self._exclusions(plan, st)
         queries = plan["search_queries"] + plan["skills"] + plan["assessment_needs"]
         context = " ".join([plan["role"], plan["seniority"], " ".join(plan["skills"]), st.all_user_text[-3000:]])
+        # Language-proficiency tests only when that language must be measured (not for "bilingual" or
+        # "assessed in Spanish"); filtering the pool lets the selector use the slot for something relevant.
         pool = [p for p in candidate_pool(self.index, queries, context, extra=st.previous_shortlist + explicit)
-                if p.url not in excluded]
+                if p.url not in excluded and conv.allowed_language_test(p.name, st.all_user_text)]
 
         selected: list[Product] = []
         reply_text = ""
@@ -224,7 +273,7 @@ class Agent:
         if not selected:  # never return an empty shortlist from the recommend branch
             return AgentReply(DEFAULT_QUESTION, action="clarify")
         reply = f"{reply_text.strip()}\n\n{format_shortlist(selected)}"
-        return AgentReply(reply, selected, action="recommend")
+        return AgentReply(reply, selected, action="recommend", candidates=pool)
 
     def _select(self, plan: dict, st: conv.ConversationState, pool: list[Product], deadline: float):
         req_lines = [f"{k}: {v if isinstance(v, str) else ', '.join(v)}" for k, v in plan.items()
