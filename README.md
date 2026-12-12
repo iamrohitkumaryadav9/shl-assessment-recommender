@@ -1,52 +1,59 @@
-# SHL Assessment Recommender: Starter Repo
+# SHL Assessment Recommender (conversational)
 
-Starter repository for the **Conversational SHL Assessment Recommender** assignment. Read the assignment PDF for the problem statement, and **[CONTRACT.md](CONTRACT.md)** for the rules your submission must follow.
+A FastAPI service that takes a hiring conversation and replies with either a clarifying question, a grounded shortlist of SHL **Individual Test Solutions**, a catalogue-grounded comparison, or a refusal. Built on the starter repository: see [CONTRACT.md](CONTRACT.md) for the API and runtime contract and [APPROACH.md](APPROACH.md) for design decisions and evaluation.
 
-## What's here
+## API
 
-```
-.env.example                    # the only env vars you get: OPENAI_API_KEY, OPENAI_BASE_URL, PORT
-CONTRACT.md                     # repo layout, runtime rules, API schema, limits
-data/shl_product_catalog.json   # the SHL product catalog
-sample_cases/                   # sample conversations (C1–C10)
-scripts/validate_submission.sh  # run before submitting
-```
+- `GET /health` → `{"status": "ok"}`
+- `POST /chat` with `{"messages": [{"role": "user"|"assistant", "content": "..."}]}` → `{"reply": str, "recommendations": [{"name", "url", "test_type"}], "end_of_conversation": bool}`
 
-## Getting started
+The service is stateless. Every call carries the full history.
 
-1. Use this repo as your starting point (fork it or copy it into a fresh repo).
-2. `cp .env.example .env` and fill in your own key and base URL for local development.
-3. Build your service anywhere in the repo, plus a `Dockerfile` at the root, following [CONTRACT.md](CONTRACT.md).
-4. Run the validator until it reports **READY**.
-5. Push, and submit your repository URL.
+## Run
 
-`sample_cases/` shows example conversations; use them to test your agent's behaviour.
-
-## Models you can use
-
-These models are enabled on the OpenAI-compatible endpoint at `OPENAI_BASE_URL`. Use the exact model IDs below:
-
-| Model ID | Use |
-|----------|-----|
-| `claude-haiku-5.5` | Chat / LLM |
-| `azure_ai/Microsoft-Decision-1` | Decision model |
-| `text-embedding-3-small` | Embeddings (the only embedding model allowed) |
-
-Use only these models. Calls to any other model may fail.
-
-## Validating your submission
+Environment variables (only these): `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `PORT`.
 
 ```bash
-./scripts/validate_submission.sh
+docker build -t shl-recommender .
+docker run -p 8000:8000 -e PORT=8000 -e OPENAI_API_KEY=... -e OPENAI_BASE_URL=... shl-recommender
 ```
 
-Requires `docker`, `curl` and `jq` (plus `sqlite3` or `python3` if you commit a Chroma index). It makes no LLM calls, so it costs nothing. It checks the contract only, not the quality of your agent.
-
-To iterate faster without Docker, start your server locally **with a dummy key** and point the validator at it:
+Without Docker:
 
 ```bash
-OPENAI_API_KEY=dummy PORT=8000 <your start command> &
-./scripts/validate_submission.sh --url http://localhost:8000
+pip install -r requirements.txt
+uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}
 ```
 
-Run the full Docker check at least once before submitting.
+If the LLM is unreachable, `/health` still comes up and `/chat` falls back to deterministic rules plus BM25 ranking.
+
+## Layout
+
+```
+app/
+  main.py          FastAPI routes; contract-safe error handling
+  schemas.py       request/response models (exact contract)
+  catalog.py       catalogue loading, validation, test-type codes, name/alias resolution
+  retrieval.py     BM25 index + candidate pool construction
+  conversation.py  stateless context reconstruction, guards, rule-based fallbacks
+  agent.py         decision engine: clarify / recommend+refine / compare / confirm / refuse
+  prompts.py       planner, selector and comparison prompts
+  llm.py           OpenAI-compatible client with deadlines, retry, JSON parsing
+eval/run_eval.py   trace replay + simulated user (Recall@5) and behaviour probes
+tests/             offline unit/API tests with a mocked LLM
+data/              SHL catalogue (unmodified)
+sample_cases/      public conversation traces
+```
+
+## Test and evaluate
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest -q                                  # 28 offline tests, mocked LLM
+python -m eval.run_eval --mode replay      # replays sample_cases, prints Recall@5 (needs .env with key)
+python -m eval.run_eval --mode simulate    # LLM-simulated user, stops at first shortlist
+python -m eval.run_eval --probes           # behaviour probes
+./scripts/validate_submission.sh           # official contract checker
+```
+
+`eval/run_eval.py` reads a local `.env` for development convenience. The service itself reads only real environment variables.
